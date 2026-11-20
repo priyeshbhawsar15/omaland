@@ -13,7 +13,7 @@ import "Paths.js" as Paths
 //
 // One renderer feeds both paths, so they can't drift:
 //   preview   hyprctl eval <body>   — instant, in memory, discarded by reload
-//   persist   the same Lua spliced into looknfeel.lua / hyprland.lua, then
+//   persist   the same Lua spliced into the personal looknfeel.lua block, then
 //             hyprctl reload
 //
 // `hyprctl keyword` is deliberately absent: Hyprland rejects it under the Lua
@@ -28,6 +28,7 @@ Item {
   readonly property string home: Quickshell.env("HOME")
   readonly property string readLua: Paths.fromUrl(Qt.resolvedUrl("read.lua"))
   readonly property string configPath: home + "/.config/hypr/looknfeel.lua"
+  readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string displayPath: "~/.config/hypr/looknfeel.lua"
 
   property bool opened: false
@@ -39,6 +40,13 @@ Item {
   // Kept apart so reloading one file can't drop the other's keys.
   property var diskConfig: ({})
   property int pendingSaves: 0
+
+  // Omarchy's Appearance presets: which options its active toggles hold, the
+  // default workspace layout, and whether Omarchy (4.5+) owns Full opacity.
+  property var toggleLocks: ({})
+  property string workspaceLayoutDefault: ""
+  property bool omarchyOwnsOpacity: false
+  property bool omarchyOpaque: false
 
   property int sectionIndex: 0
   property int cursorIndex: 0
@@ -80,6 +88,8 @@ Item {
     root.opened = true
     configFile.reload()
     defaultsFile.reload()
+    layoutFile.reload()
+    scanToggles()
     refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -143,11 +153,35 @@ Item {
 
   // --------------------------------------------------------------- values
 
+  // An Appearance preset loads after looknfeel.lua, so an option it sets can't
+  // be changed from here; the row shows the live value and where it's held.
+  function lockFor(key) {
+    if (root.toggleLocks[key] !== undefined) return Schema.toggleLabel(root.toggleLocks[key])
+    if (key === "general:layout" && root.workspaceLayoutDefault !== ""
+        && root.workspaceLayoutDefault !== "floating") return Schema.WORKSPACE_LAYOUT_LOCK
+    return ""
+  }
+
+  // On 4.5 Full opacity is Omarchy's own Opaque mode, driven through its
+  // command: Omarchy loads it before floating workspaces pin their windows, an
+  // ordering a rule in the personal looknfeel.lua block can't keep.
+  function handsOff(item) {
+    return item.key === Schema.OPAQUE_WINDOWS_KEY && root.omarchyOwnsOpacity
+  }
+
+  function descriptionFor(item) {
+    if (handsOff(item) && item.handoffDescription) return item.handoffDescription
+    return item.description
+  }
+
   function isModified(key) {
+    if (key === Schema.OPAQUE_WINDOWS_KEY && root.omarchyOwnsOpacity) return false
     return root.overrides[key] !== undefined
   }
 
   function valueFor(item) {
+    if (handsOff(item)) return root.omarchyOpaque
+    if (lockFor(item.key) !== "" && root.effective[item.key] !== undefined) return root.effective[item.key]
     if (root.overrides[item.key] !== undefined) return root.overrides[item.key]
     if (root.effective[item.key] !== undefined) return root.effective[item.key]
     if (item.fallback !== undefined) return item.fallback
@@ -160,15 +194,23 @@ Item {
 
   function isAvailable(item) {
     if (item.key === Schema.ANIMATION_SPEED_KEY && root.animationBaseline.length === 0) return false
+    if (lockFor(item.key) !== "") return false
     if (!item.needs || item.needsValue !== undefined) return true
     var dep = Schema.itemFor(item.needs)
     return dep ? valueFor(dep) === true : true
   }
 
   function setValue(item, value, commit) {
-    // Switching a synthetic toggle off isn't a value, it's the absence of one:
-    // drop the key so the emitted Lua disappears and Omarchy's default returns.
-    if (item.synthetic && item.type === "bool" && value !== true) {
+    if (handsOff(item)) {
+      root.omarchyOpaque = value === true
+      transparencyProc.command = ["omarchy-hyprland-window-transparency", value === true ? "opaque" : "transparent"]
+      transparencyProc.running = true
+      return
+    }
+
+    // Switching a synthetic toggle back to its default isn't a value, it's the
+    // absence of one: drop the key so the default's Lua (or lack of it) returns.
+    if (item.synthetic && item.type === "bool" && value === (item.fallback === true)) {
       resetKeys([item.key])
       return
     }
@@ -216,10 +258,11 @@ Item {
   }
 
   // The shell mirrors decoration:rounding and general:gaps_out into Style for
-  // the menu, notifications and every panel, but only re-reads them at startup
-  // and when a theme is applied — it doesn't watch looknfeel.lua. Ask it to
-  // re-read after anything that changes what Hyprland reports. Undocumented
-  // surface, so a missing method leaves the shell stale rather than throwing.
+  // the menu, notifications and every panel. Since Omarchy 4.5 it re-reads them
+  // on Hyprland's configreloaded event, which covers a save but not a preview:
+  // `hyprctl eval` doesn't fire it. Earlier versions only re-read at startup
+  // and on a theme change. Undocumented surface, so a missing method leaves the
+  // shell stale rather than throwing.
   function syncShellStyle() {
     if (typeof Style.scheduleRefresh === "function") Style.scheduleRefresh()
   }
@@ -227,6 +270,7 @@ Item {
   function adoptDisk() {
     var out = {}
     for (var k in root.diskConfig) out[k] = root.diskConfig[k]
+    if (root.omarchyOwnsOpacity) delete out[Schema.OPAQUE_WINDOWS_KEY]
     root.overrides = out
   }
 
@@ -341,6 +385,7 @@ Item {
       var read = LuaConfig.parseHarness(out)
       var next = read.overrides
       if (read.opaque) next[Schema.OPAQUE_WINDOWS_KEY] = true
+      if (read.mediaTagged && !read.mediaOverride) next[Schema.OPAQUE_MEDIA_KEY] = false
       var speed = LuaConfig.animationSpeedFrom(read.animations, root.animationBaseline)
       if (speed !== undefined) next[Schema.ANIMATION_SPEED_KEY] = speed
       root.diskConfig = next
@@ -392,7 +437,54 @@ Item {
     onExited: {
       errorsProc.running = true
       root.refresh()
+      root.scanToggles()
       root.syncShellStyle()
+    }
+  }
+
+  // Runs Omarchy's own copy of each toggle the user has switched on through
+  // read.lua, so what a preset holds comes from the preset — never from a list
+  // kept here. Only names Omarchy ships are run, and only its shipped copies:
+  // the state directory has held generated files Omarchy itself refuses to
+  // load as code.
+  function scanToggles() {
+    toggleScan.running = true
+  }
+
+  Process {
+    id: toggleScan
+    command: ["bash", "-c",
+        'for f in "$2"/*.lua; do [ -f "$f" ] && printf "shipped\t%s\n" "$(basename "$f" .lua)"; done\n'
+      + 'for f in "$1"/*.lua; do\n'
+      + '  name=$(basename "$f" .lua); shipped="$2/$name.lua"\n'
+      + '  [ -f "$f" ] && [ -f "$shipped" ] || continue\n'
+      + '  printf "active\t%s\n" "$name"\n'
+      + '  lua "$3" "$shipped" 2>/dev/null\n'
+      + 'done\n',
+      "bash", root.stateHome + "/omarchy/toggles/hypr", root.omarchyPath + "/default/hypr/toggles", root.readLua]
+    environment: ({ OMARCHY_PATH: root.omarchyPath })
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var scan = LuaConfig.parseToggles(text)
+        root.toggleLocks = scan.locks
+        root.omarchyOpaque = scan.active.indexOf("window-opaque") !== -1
+        var owns = scan.shipped.indexOf("window-opaque") !== -1
+        if (owns !== root.omarchyOwnsOpacity) {
+          root.omarchyOwnsOpacity = owns
+          root.adoptDisk()
+        }
+      }
+    }
+  }
+
+  // Omarchy's command reloads Hyprland itself, and restarts the terminals so
+  // their glass follows.
+  Process {
+    id: transparencyProc
+    onExited: {
+      root.scanToggles()
+      root.refresh()
     }
   }
 
@@ -445,6 +537,16 @@ Item {
     }
   }
 
+
+  FileView {
+    id: layoutFile
+    path: root.stateHome + "/omarchy/workspace-layouts/default.lua"
+    printErrors: false
+    watchChanges: true
+    onLoaded: root.workspaceLayoutDefault = LuaConfig.workspaceLayoutDefault(text())
+    onLoadFailed: root.workspaceLayoutDefault = ""
+    onFileChanged: reload()
+  }
 
   FileView {
     id: defaultsFile
@@ -704,6 +806,8 @@ Item {
                 value: root.valueFor(modelData)
                 modified: root.isModified(modelData.key)
                 available: root.isAvailable(modelData)
+                description: root.descriptionFor(modelData)
+                lockedBy: root.lockFor(modelData.key)
                 hasCursor: root.cursorIndex === index
                 foreground: root.foreground
                 accent: root.accent
