@@ -36,6 +36,9 @@ Item {
   property var overrides: ({})          // what the managed blocks set
   property var effective: ({})          // what Hyprland reports right now
   property var animationBaseline: []    // Omarchy's shipped animation set
+  property bool animationsUnreadable: false  // the block has animations at no measurable speed
+  property bool optionsRead: false      // Hyprland answered getoption at all
+  property var hyprOptions: ({})        // enum choices Hyprland describes itself
 
   // Kept apart so reloading one file can't drop the other's keys.
   property var diskConfig: ({})
@@ -90,6 +93,7 @@ Item {
     defaultsFile.reload()
     layoutFile.reload()
     scanToggles()
+    describeProc.running = true
     refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -149,6 +153,17 @@ Item {
       }
     }
     root.effective = next
+    root.optionsRead = Object.keys(next).length > 0
+  }
+
+  // An option this Hyprland doesn't know comes back from getoption as an
+  // error, not a value. Writing it would only earn a config error.
+  function supported(item) {
+    return item.synthetic === true || !root.optionsRead || root.effective[item.key] !== undefined
+  }
+
+  function optionsFor(item) {
+    return root.hyprOptions[item.key] || item.options || []
   }
 
   // --------------------------------------------------------------- values
@@ -170,6 +185,7 @@ Item {
   }
 
   function descriptionFor(item) {
+    if (!supported(item) && item.since) return "Needs Hyprland " + item.since + " or later."
     if (handsOff(item) && item.handoffDescription) return item.handoffDescription
     return item.description
   }
@@ -188,13 +204,18 @@ Item {
     if (item.type === "bool") return false
     // An enum must never fall back to a number — it would be written out as an
     // option name that doesn't exist.
-    if (item.type === "enum") return (item.options && item.options.length > 0) ? item.options[0].value : ""
+    if (item.type === "enum") {
+      var choices = optionsFor(item)
+      return choices.length > 0 ? choices[0].value : ""
+    }
     return 0
   }
 
   function isAvailable(item) {
-    if (item.key === Schema.ANIMATION_SPEED_KEY && root.animationBaseline.length === 0) return false
+    if (item.key === Schema.ANIMATION_SPEED_KEY && root.animationsUnreadable) return false
     if (lockFor(item.key) !== "") return false
+    if (!supported(item)) return false
+    if (item.type === "enum" && optionsFor(item).length === 0) return false
     if (!item.needs || item.needsValue !== undefined) return true
     var dep = Schema.itemFor(item.needs)
     return dep ? valueFor(dep) === true : true
@@ -248,7 +269,7 @@ Item {
   // --------------------------------------------------------------- writing
 
   function livePreview() {
-    var body = LuaConfig.renderPreview(root.overrides, root.animationBaseline)
+    var body = LuaConfig.renderPreview(root.overrides)
     if (!body) return
     // One eval in flight at a time with the newest state queued behind it, so
     // a slider drag can't outrun hyprctl.
@@ -278,7 +299,13 @@ Item {
     persistTimer.stop()
 
     var configCurrent = configFile.text()
-    var configNext = LuaConfig.applyBlock(configCurrent, LuaConfig.renderConfigBody(root.overrides, root.animationBaseline))
+    // Rewriting the block drops animations whose multiplier couldn't be
+    // measured, so it waits until it can be rather than losing them.
+    if (root.animationsUnreadable) {
+      root.errorText = "Couldn't read Omarchy's animations, so nothing was saved: your animation speed would be lost."
+      return
+    }
+    var configNext = LuaConfig.applyBlock(configCurrent, LuaConfig.renderConfigBody(root.overrides))
 
     var writeConfig = configNext !== configCurrent
     if (!writeConfig) {
@@ -339,7 +366,7 @@ Item {
       return
     }
     if (item.type === "enum") {
-      var options = item.options || []
+      var options = optionsFor(item)
       if (options.length === 0) return
       var at = 0
       for (var i = 0; i < options.length; i++)
@@ -384,10 +411,13 @@ Item {
     function apply(out) {
       var read = LuaConfig.parseHarness(out)
       var next = read.overrides
+      // Personal fork: the window rules live in this same block.
       if (read.opaque) next[Schema.OPAQUE_WINDOWS_KEY] = true
       if (read.mediaTagged && !read.mediaOverride) next[Schema.OPAQUE_MEDIA_KEY] = false
-      var speed = LuaConfig.animationSpeedFrom(read.animations, root.animationBaseline)
+      var speed = read.animationSpeed !== undefined ? read.animationSpeed
+        : LuaConfig.animationSpeedFrom(read.animations, root.animationBaseline)
       if (speed !== undefined) next[Schema.ANIMATION_SPEED_KEY] = speed
+      root.animationsUnreadable = speed === undefined && read.animations.length > 0
       root.diskConfig = next
       root.adoptDisk()
     }
@@ -398,8 +428,8 @@ Item {
     }
   }
 
-
-  // Omarchy's shipped animation set, the fixed reference the multiplier scales.
+  // Omarchy's shipped animation set: only what a block from before
+  // LuaConfig.SPEED_GLOBAL is measured against.
   Process {
     id: baselineReader
     stdout: StdioCollector {
@@ -409,6 +439,25 @@ Item {
         // The block was parsed before the baseline landed, so its multiplier
         // could not be measured yet.
         configFile.reload()
+      }
+    }
+  }
+
+  // Choices Hyprland lists for its own enums, read rather than copied here.
+  Process {
+    id: describeProc
+    command: ["hyprctl", "-j", "descriptions"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var next = {}
+        var items = Schema.allItems()
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].optionsFrom !== "hyprland") continue
+          var choices = Schema.hyprlandOptions(text, items[i].key)
+          if (choices.length > 0) next[items[i].key] = choices
+        }
+        root.hyprOptions = next
       }
     }
   }
@@ -459,7 +508,9 @@ Item {
       + '  name=$(basename "$f" .lua); shipped="$2/$name.lua"\n'
       + '  [ -f "$f" ] && [ -f "$shipped" ] || continue\n'
       + '  printf "active\t%s\n" "$name"\n'
-      + '  lua "$3" "$shipped" 2>/dev/null\n'
+      + '  if ! out=$(lua "$3" "$shipped" 2>&1); then\n'
+      + '    printf "error\t%s\t%s\n" "$name" "$(printf "%s" "$out" | head -n 1 | tr "\t" " ")"\n'
+      + '  elif [ -n "$out" ]; then printf "%s\n" "$out"; fi\n'
       + 'done\n',
       "bash", root.stateHome + "/omarchy/toggles/hypr", root.omarchyPath + "/default/hypr/toggles", root.readLua]
     environment: ({ OMARCHY_PATH: root.omarchyPath })
@@ -468,6 +519,10 @@ Item {
       onStreamFinished: {
         var scan = LuaConfig.parseToggles(text)
         root.toggleLocks = scan.locks
+        // A preset that can't be read can't lock its rows, which would then
+        // look editable while it overrides them; say so rather than hide it.
+        if (scan.errors.length > 0)
+          root.errorText = "Couldn't read " + Schema.toggleLabel(scan.errors[0].name) + ": " + scan.errors[0].message
         root.omarchyOpaque = scan.active.indexOf("window-opaque") !== -1
         var owns = scan.shipped.indexOf("window-opaque") !== -1
         if (owns !== root.omarchyOwnsOpacity) {
@@ -536,7 +591,6 @@ Item {
       reload()
     }
   }
-
 
   FileView {
     id: layoutFile
@@ -807,6 +861,7 @@ Item {
                 modified: root.isModified(modelData.key)
                 available: root.isAvailable(modelData)
                 description: root.descriptionFor(modelData)
+                options: root.optionsFor(modelData)
                 lockedBy: root.lockFor(modelData.key)
                 hasCursor: root.cursorIndex === index
                 foreground: root.foreground

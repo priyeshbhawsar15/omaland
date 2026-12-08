@@ -17,12 +17,14 @@ function load(file, exports) {
 }
 
 const Schema = load("Schema.js", [
-  "SECTIONS", "ANIMATION_SPEED_KEY", "allItems", "itemFor", "queryKeys", "quantize", "toggleLabel"
+  "SECTIONS", "ANIMATION_SPEED_KEY", "allItems", "itemFor", "queryKeys", "quantize", "toggleLabel",
+  "hyprlandOptions"
 ])
 const Lua = load("LuaConfig.js", [
   "renderBlock", "renderConfigBody", "renderWindowsBody", "renderPreview",
   "parseHarness", "animationSpeedFrom", "applyBlock", "splitBlock",
-  "lowersOpacity", "migrateWindowsBlock", "parseToggles", "workspaceLayoutDefault"
+  "lowersOpacity", "migrateWindowsBlock", "parseToggles", "workspaceLayoutDefault",
+  "renderAnimations", "hasLegacyAnimations", "migrateAnimationsBlock", "SPEED_GLOBAL"
 ])
 
 let failures = 0
@@ -71,7 +73,26 @@ const baseline = fs.existsSync(defaultsPath) ? readFile(defaultsPath).animations
 
 // Personal rules belong in the personal module, never the packaged entrypoint.
 eq("full opacity persists in looknfeel config body",
-   readSource(Lua.renderConfigBody({ "omaland:opaque_windows": true }, baseline)).opaque, true)
+   readSource(Lua.renderConfigBody({ "omaland:opaque_windows": true })).opaque, true)
+check("preview and saved block are the same text",
+      Lua.renderPreview({ "omaland:opaque_windows": true, "decoration:rounding": 12 })
+        === Lua.renderConfigBody({ "omaland:opaque_windows": true, "decoration:rounding": 12 }))
+
+// Personal fork: both migrations rewrite the one looknfeel.lua block, so each
+// must leave the other's lines in place.
+{
+  const shared = Lua.applyBlock("-- personal\n",
+    'hl.animation({ leaf = "global", enabled = true, speed = 10, bezier = "default" })\n'
+    + 'o.window(".*", { opacity = "1 1" })')
+  const anim = Lua.migrateAnimationsBlock(shared, 1.5)
+  check("animation migration keeps window rules in the shared block",
+        anim.indexOf('o.window(".*", { opacity = "1 1" })') !== -1 && anim.indexOf(Lua.SPEED_GLOBAL) !== -1, anim)
+  const win = Lua.migrateWindowsBlock(shared, true)
+  check("window migration keeps animations in the shared block",
+        win.removedFullOpacity && win.text.indexOf("hl.animation(") !== -1, win.text)
+  check("migrations leave text outside the fences alone",
+        anim.indexOf("-- personal\n") === 0 && win.text.indexOf("-- personal\n") === 0)
+}
 
 console.log("\nSchema")
 
@@ -118,12 +139,29 @@ check("every `needsValue` names a real option of a real enum", Schema.allItems()
 
 const forceSplit = Schema.itemFor("dwindle:force_split")
 eq("numeric enum stays a number", Schema.quantize(forceSplit, "2"), 2)
+
+// Hyprland 0.57's blur styles: the choices come from Hyprland, not from here.
+const descriptions = JSON.stringify([
+  { name: "decoration:blur:size", map: null },
+  { name: "decoration:blur:variant", map: [{ haze: 10 }, { heat_shimmer: 7 }, { frost: 1 }, { kawase: 0 }] }
+])
+eq("an enum's choices are read from Hyprland's own description",
+   Schema.hyprlandOptions(descriptions, "decoration:blur:variant"),
+   [{ value: 0, label: "Kawase" }, { value: 1, label: "Frost" }, { value: 7, label: "Heat shimmer" }, { value: 10, label: "Haze" }])
+eq("an option with no map has no choices", Schema.hyprlandOptions(descriptions, "decoration:blur:size"), [])
+eq("unreadable descriptions give no choices", Schema.hyprlandOptions("no such thing", "decoration:blur:variant"), [])
+const variant = Schema.itemFor("decoration:blur:variant")
+check("the blur style keeps no list of its own", variant.optionsFrom === "hyprland" && variant.options.length === 0)
+check("the blur style writes Hyprland's number", Lua.renderConfigBody({ "decoration:blur:variant": Schema.quantize(variant, "8") })
+      .indexOf("variant = 8") !== -1)
+check("options newer than 0.56 say which Hyprland they need", ["decoration:blur:variant", "decoration:blur:proportional",
+      "decoration:wobble:enabled", "decoration:wobble:intensity"].every(function(k) { return Schema.itemFor(k).since === "0.57" }))
 check("numeric enum renders unquoted",
-      Lua.renderConfigBody({ "dwindle:force_split": 2 }, baseline).indexOf("force_split = 2,") !== -1)
+      Lua.renderConfigBody({ "dwindle:force_split": 2 }).indexOf("force_split = 2,") !== -1)
 eq("numeric enum round trips",
-   readBlock(Lua.applyBlock("", Lua.renderConfigBody({ "dwindle:force_split": 0 }, baseline))).overrides["dwindle:force_split"], 0)
+   readBlock(Lua.applyBlock("", Lua.renderConfigBody({ "dwindle:force_split": 0 }))).overrides["dwindle:force_split"], 0)
 check("string enums still quote",
-      Lua.renderConfigBody({ "master:orientation": "top" }, baseline).indexOf('orientation = "top"') !== -1)
+      Lua.renderConfigBody({ "master:orientation": "top" }).indexOf('orientation = "top"') !== -1)
 
 // hyprctl is asked only about real options; synthetics are backed by emitted
 // Lua and must stay out of the getoption batch.
@@ -158,12 +196,12 @@ const overrides = {
   "decoration:shadow:sharp": false
 }
 
-const body = Lua.renderConfigBody(overrides, baseline)
+const body = Lua.renderConfigBody(overrides)
 check("enum renders as a quoted Lua string", body.indexOf('layout = "scrolling"') !== -1, body)
 check("booleans render bare", body.indexOf("enabled = true") !== -1)
 check("nested tables nest", /blur = \{[\s\S]*size = 6/.test(body))
 
-eq("empty override set renders nothing", Lua.renderConfigBody({}, baseline), "")
+eq("empty override set renders nothing", Lua.renderConfigBody({}), "")
 
 const opaque = Lua.renderWindowsBody({ "omaland:opaque_windows": true })
 check("opaque toggle uses Omarchy's o.window helper",
@@ -172,7 +210,7 @@ check("opaque rule is detected by the harness", readSource(opaque).opaque === tr
 check("a plain config block is not read as opaque", readSource("hl.config({ general = { gaps_in = 1 } })").opaque === false)
 eq("opaque toggle off emits nothing", Lua.renderWindowsBody({ "omaland:opaque_windows": false }), "")
 eq("window rules share the personal looknfeel body",
-   readSource(Lua.renderConfigBody({ "omaland:opaque_windows": true }, baseline)).opaque, true)
+   readSource(Lua.renderConfigBody({ "omaland:opaque_windows": true })).opaque, true)
 eq("config settings stay out of the hyprland body",
    Lua.renderWindowsBody({ "decoration:rounding": 12 }), "")
 console.log("\nMedia opacity")
@@ -200,16 +238,19 @@ check("off is remembered with the sliders at 1",
 // Personal fork: window rules share the looknfeel.lua block (hyprland.lua is
 // package-managed), so the switch's "off" tagging is recorded there.
 check("the switch is recorded in the personal looknfeel body",
-      Lua.renderConfigBody({ "omaland:opaque_media": false }, baseline).indexOf("+omaland-opaque") !== -1)
+      Lua.renderConfigBody({ "omaland:opaque_media": false }).indexOf("+omaland-opaque") !== -1)
 check("the tag is cleared from every window before it's handed out",
       media.indexOf('o.window(".*", { tag = "-omaland-opaque" })') === 0, media)
 check("the block asks Omarchy which model it runs, at load time",
       media.indexOf("if o.transparent_window then") !== -1, media)
 check("on 4.5 it follows the transparent-window tag",
       rawRead("o.transparent_window = function() end\n" + media).indexOf("tag:negative:transparent-window\t+omaland-opaque") !== -1)
+// read.lua answers for any helper it has no stub for, so o.transparent_window
+// reads as present; dropping that fallback stands in for a 4.0 Omarchy.
+const as40 = "setmetatable(o, nil)\n" + media
 check("on 4.0 it follows the default-opacity tag",
-      rawRead(media).indexOf("tag:negative:default-opacity\t+omaland-opaque") !== -1
-      && rawRead(media).indexOf("transparent-window") === -1)
+      rawRead(as40).indexOf("tag:negative:default-opacity\t+omaland-opaque") !== -1
+      && rawRead(as40).indexOf("transparent-window") === -1)
 check("a window Super + Backspace opts in is handed back before the override",
       media.indexOf('{ tag = "transparent-window" }, { tag = "-omaland-opaque" }') !== -1
       && media.indexOf('{ tag = "transparent-window" }, { tag = "-omaland-opaque" }') < media.indexOf("override"), media)
@@ -288,7 +329,8 @@ check("window rules lock nothing", scan.locks["org\\.gnome\\.Nautilus"] === unde
 eq("workspace layout default is read as Omarchy reads it",
    Lua.workspaceLayoutDefault('o.workspace_mode({ default = "scrolling" })\n'), "scrolling")
 eq("no default file, no default", Lua.workspaceLayoutDefault(""), "")
-eq("known toggles name their menu item", Schema.toggleLabel("corners-sharp"), "Appearance › Window Corners › Sharp")
+eq("known toggles name their menu item", Schema.toggleLabel("corners-sharp"), "Appearance › Windows › Window Corners › Sharp")
+eq("the dock's glass names its menu item", Schema.toggleLabel("dock-glassy"), "Appearance › Dock › Dock Background")
 check("unknown toggles still get a name", Schema.toggleLabel("future-thing").indexOf("future-thing") !== -1)
 
 const glassy = OMARCHY + "/default/hypr/toggles/window-glassy.lua"
@@ -302,8 +344,37 @@ if (!fs.existsSync(glassy)) {
         Lua.parseHarness(out).overrides["decoration:blur:size"] !== undefined, out.split("\n")[0])
 }
 
+// Omarchy 4.6's Glassy presets call o.software_rendering_defaults(), which
+// read.lua has no stub for; every shipped toggle has to read regardless.
+const togglesDir = OMARCHY + "/default/hypr/toggles"
+if (fs.existsSync(togglesDir)) {
+  const unreadable = fs.readdirSync(togglesDir).filter(function(f) { return /\.lua$/.test(f) }).filter(function(f) {
+    try {
+      execFileSync("lua", [path.join(root, "read.lua"), path.join(togglesDir, f)],
+                   { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: Object.assign({}, process.env, { OMARCHY_PATH: OMARCHY }) })
+      return false
+    } catch (e) { return true }
+  })
+  eq("every shipped toggle reads, whatever helpers it calls", unreadable, [])
+}
+check("a helper read.lua has never heard of is a no-op",
+      rawRead("if o.brand_new_helper() then error('took the wrong path') end\nhl.config({ a = hl.get_config('x') == nil })")
+        .indexOf("k\ta\tboolean\ttrue") !== -1)
+
+const scanned = Lua.parseToggles([
+  "shipped\twindow-glassy", "shipped\twindow-opaque",
+  "active\twindow-glassy", "w\t.*\t0.75 0.75",
+  "active\twindow-opaque", "w\ttag:transparent-window\t1 1",
+  "active\tbar-glassy", "error\tbar-glassy\tglass.lua:7: attempt to call a nil value"
+].join("\n"))
+eq("a preset fading every window holds the media switch", scanned.locks["omaland:opaque_media"], "window-glassy")
+check("a preset with a narrower rule doesn't", Lua.parseToggles(
+  "active\twindow-opaque\nw\ttag:transparent-window\t1 1").locks["omaland:opaque_media"] === undefined)
+eq("a preset that can't be read is reported", scanned.errors,
+   [{ name: "bar-glassy", message: "glass.lua:7: attempt to call a nil value" }])
+
 check("preview carries both bodies", (function() {
-  const both = Lua.renderPreview({ "decoration:rounding": 12, "omaland:opaque_windows": true }, baseline)
+  const both = Lua.renderPreview({ "decoration:rounding": 12, "omaland:opaque_windows": true })
   return both.indexOf("rounding = 12") !== -1 && both.indexOf("o.window") !== -1
 })())
 
@@ -315,12 +386,12 @@ const userFile = [
   ""
 ].join("\n")
 
-const configBody = Lua.renderConfigBody(overrides, baseline)
+const configBody = Lua.renderConfigBody(overrides)
 const withBlock = Lua.applyBlock(userFile, configBody)
 check("user content is preserved verbatim", withBlock.indexOf(userFile.trim()) === 0)
 eq("round trip is exact", readBlock(withBlock).overrides, overrides)
 eq("re-rendering is idempotent",
-   Lua.applyBlock(withBlock, Lua.renderConfigBody(readBlock(withBlock).overrides, baseline)), withBlock)
+   Lua.applyBlock(withBlock, Lua.renderConfigBody(readBlock(withBlock).overrides)), withBlock)
 eq("clearing every override restores the original file", Lua.applyBlock(withBlock, ""), userFile)
 
 // A block that was hand-edited between sessions has to survive being read back.
@@ -346,29 +417,54 @@ if (baseline.length === 0) {
   const styled = baseline.filter(function(l) { return l.style })[0]
   check("styles survive parsing", !!styled, JSON.stringify(styled))
 
-  const doubled = Lua.renderConfigBody({ "omaland:animation_speed": 2 }, baseline)
-  const halved = new RegExp("leaf = \"windows\", enabled = true, speed = "
-    + String(Math.round((windows.speed / 2) * 100) / 100).replace(".", "\\."))
-  check("multiplier halves the duration", halved.test(doubled), doubled.split("\n")[2])
-  eq("multiplier is measured back off the block, with no marker",
-     Lua.animationSpeedFrom(readSource(doubled).animations, baseline), 2)
-  eq("an unscaled block measures as 1.0",
-     Lua.animationSpeedFrom(readSource(Lua.renderConfigBody({ "omaland:animation_speed": 1 }, baseline)).animations, baseline), 1)
+  const doubled = Lua.renderConfigBody({ "omaland:animation_speed": 2 })
+  const back = readSource(doubled)
+  eq("the multiplier is read back as written", back.animationSpeed, 2)
+  const scaled = back.animations.filter(function(a) { return a.leaf === "windows" })[0]
+  check("Omarchy's shipped speeds are scaled at load time",
+        scaled && Math.abs(scaled.speed - windows.speed / 2) < 1e-9, JSON.stringify(scaled))
+  check("no speed is written into the block — Omarchy's are read each load",
+        !new RegExp("speed = " + String(windows.speed).replace(".", "\\.") + "|speed = " + String(windows.speed / 2).replace(".", "\\.")).test(doubled), doubled)
+  eq("every shipped leaf comes through", back.animations.length, baseline.length)
   check("nothing but Lua is written — no omaland markers",
-     doubled.indexOf("omaland:") === -1, doubled.split("\n")[0])
-
-  // Scaling must always start from the shipped set, never from a previous
-  // result, or repeated adjustments would compound.
-  const once = Lua.renderConfigBody({ "omaland:animation_speed": 1.5 }, baseline)
-  const twice = Lua.renderConfigBody({ "omaland:animation_speed": 1.5 }, baseline)
-  eq("multiplier does not compound", once, twice)
-
-  check("disabled leaves emit no speed",
-        /leaf = "workspaces", enabled = false \}/.test(doubled))
+        doubled.indexOf("omaland:") === -1, doubled.split("\n")[0])
+  eq("re-rendering is stable", Lua.renderConfigBody({ "omaland:animation_speed": 1.5 }),
+     Lua.renderConfigBody({ "omaland:animation_speed": 1.5 }))
+  check("disabled leaves stay disabled, with no speed", back.animations.some(function(a) {
+    return a.leaf === "workspaces" && !a.enabled && a.speed === undefined
+  }))
   check("styles survive the render/read round trip", (function() {
-    const back = readSource(doubled).animations.filter(function(a) { return a.leaf === "windowsIn" })[0]
-    return back && back.style === "popin 87%" && back.bezier === "easeOutQuint"
+    const leaf = back.animations.filter(function(a) { return a.leaf === "windowsIn" })[0]
+    return leaf && leaf.style === "popin 87%" && leaf.bezier === "easeOutQuint"
   })())
+  check("an Omarchy file that can't be found leaves animations alone",
+        rawRead("package.path = ''\n" + doubled).indexOf("\ta\t") === -1)
+
+  // A block from before the global held each leaf's speed outright.
+  const legacyLines = baseline.map(function(l) {
+    const parts = ['leaf = "' + l.leaf + '"', "enabled = " + l.enabled]
+    if (l.enabled) {
+      parts.push("speed = " + Math.round(l.speed / 0.68 * 100) / 100)
+      if (l.bezier) parts.push('bezier = "' + l.bezier + '"')
+      if (l.style) parts.push('style = "' + l.style + '"')
+    }
+    return "hl.animation({ " + parts.join(", ") + " })"
+  })
+  const legacy = Lua.applyBlock("-- mine\n", Lua.renderConfigBody({ "decoration:rounding": 4 }) + "\n\n" + legacyLines.join("\n"))
+  const legacyRead = readBlock(legacy)
+  const legacySpeed = Lua.animationSpeedFrom(legacyRead.animations, baseline)
+  eq("an old block's multiplier is measured off Omarchy's current set", legacySpeed, 0.68)
+  check("an old block is recognised", Lua.hasLegacyAnimations(legacy))
+  const migrated = Lua.migrateAnimationsBlock(legacy, legacySpeed)
+  check("migration swaps the fixed speeds for the global",
+        migrated.indexOf(Lua.SPEED_GLOBAL + " = 0.68") !== -1 && migrated.indexOf("hl.animation({ leaf") === -1, migrated)
+  eq("migration keeps the rest of the block", readBlock(migrated).overrides, { "decoration:rounding": 4 })
+  eq("migration keeps the multiplier", readBlock(migrated).animationSpeed, 0.68)
+  check("migration leaves text outside the fences alone", migrated.indexOf("-- mine\n") === 0)
+  check("a migrated block isn't migrated again", !Lua.hasLegacyAnimations(migrated)
+        && Lua.migrateAnimationsBlock(migrated, 2) === migrated)
+  eq("a block with no animations is left alone",
+     Lua.migrateAnimationsBlock(Lua.applyBlock("", "hl.config({ a = 1 })"), 1), Lua.applyBlock("", "hl.config({ a = 1 })"))
   check("read.lua rejects broken Lua loudly", (function() {
     try { readSource("hl.config({ this is not lua"); return false } catch (e) { return true }
   })())
